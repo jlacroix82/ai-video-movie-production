@@ -205,7 +205,11 @@ no blind guessing. Model files live under the folders the loaders list
 `CheckpointLoaderSimple.ckpt_name`, not `UNETLoader.unet_name`).
 
 15s ref2va on a 5090 (INT8 convrot, 1344x768, 20 steps) = several minutes
-first pass (cold model load). Poll with a background loop; don't block.
+first pass (cold model load). Poll with a background loop; don't block —
+use `../scripts/watch_renders.py` (parameterized poller: `--jobs
+PREFIX:name,PREFIX:name`, auto-downloads via /api/jobs preview_output,
+converts Windows subfolders; hand-rolled bash watchers died on
+`${VAR_$p:-}` indirect-expansion syntax — use the script, don't rewrite it).
 
 **Shared-box reality (hit live 2026-08-15):** the remote ComfyUI is a SHARED
 render box. Your job can sit `pending` behind another user's render — `/queue`
@@ -224,22 +228,70 @@ A wedged executor that survives `/interrupt` + idle GPU = the process is dying
 — restart ComfyUI on the box (close window, relaunch `Start-ComfyUI-LAN.cmd`),
 then resubmit. The completed renders (pre-wedge) are safe on disk.
 
+**THE AUDIO BUG — the native chain SILENTLY DROPS the model's audio (hit live
+2026-08-15, the #1 sound complaint):** MiniMax H3 is a JOINT audio-video model —
+the KSampler output latent contains BOTH video AND stereo-audio tensors
+(verified in `comfy/ldm/minimax/model.py`: "stereo audio (32ch, 40 Hz)
+latents jointly"; the audio stream runs its own shifted sigma schedule).
+But the canonical chain `VAEDecode -> CreateVideo -> SaveVideo` decodes ONLY
+the video half — `SaveVideo` accepts a `video` input only, no audio. Every
+render comes out with NO audio track because the audio tensor is never
+decoded. This is NOT a model limitation — it's a missing node in the chain.
+
+**The fix (verified in comfy source):** add TWO nodes to the workflow —
+`VAEDecodeAudio` (samples, audio_vae -> AUDIO) and `SaveAudio` (audio,
+filename_prefix). `VAEDecodeAudio` is explicitly built for the H3 nested
+latent: `if latent.is_nested: latent = latent.unbind()[-1]` — it unbinds the
+joint tensor and decodes the audio half through the audio_vae (BigVGAN
+vocoder, 32kHz). Output: video.mp4 (silent) + audio.wav (model-native sound),
+then mux locally: `ffmpeg -i video.mp4 -i audio.wav -c:v copy -c:a aac out.mp4`.
+The audio is SYNCHRONIZED to the frames (birds, yawns, footsteps at the
+right beats) — real sound design from the model, not post-hoc SFX pasting.
+Corrected chain template: `../templates/h3_r2v_segment_audio.json`.
+
+**The post-hoc SFX pipeline (zero-key-audio-post.md) is the FALLBACK, not the
+default** — only use it if the audio decode produces unusable output. The
+user rejected pasted SFX as "computer garbage"/"noises at random spots":
+random sounds over silent video is not sound design. Prefer model-native
+audio; use post only for music beds / extra layers ON TOP of real audio.
+
 **Visual QA is MANDATORY per segment (hit live 2026-08-15):** after download,
 extract 2 frames (early + late) and vision-check each: on-model character,
 correct beat, no duplicate characters, no merged limbs, no text, no extra
-background characters. Findings from the first Act 1 batch:
+background characters. Findings from the first Act 1 batch (6-render sample):
 - **Single-reference segments (1 ref image) produced duplication artifacts**
   (two identical Larrys, clipped duplicate heads) — ref2va hallucinates
   clones when the character isn't pinned firmly.
-- **Two-reference segments rendered CLEAN** (Larry + Lenny both pinned).
-- **Fix: use 2 reference images even in solo-character scenes** + add
-  "exactly ONE single character in frame, no duplicates, no cloned copies,
-  no extra llamas in the background, clean anatomy" to the prompt.
+- **Two-character scenes with BOTH bible refs rendered CLEAN** (Larry +
+  Lenny pinned, seg04/05/06 all perfect).
+- **SOLO scenes populated extra llamas EVEN with 2 refs + anti-duplicate
+  prompt language** (seg01/02 take2/3): the style-lock's "Two stylized
+  llamas" world description is inherited by solo segments, so the model
+  fills the frame with duplicates/herd. 2 refs pin the MAIN subject but
+  not the world.
+- **Definitive fix: per-segment SOLO STYLE-LOCK VARIANT** for solo scenes —
+  override the multi-character world text: "A single stylized llama... The
+  corral is EMPTY and QUIET — exactly ONE llama in the whole scene, alone,
+  no other animals, no other llamas anywhere, no background characters, no
+  herd." Keep the shared style-lock only for two-character segments.
 - This QA gate is now part of the standard workflow: integrity check
   (ffprobe: 15.083s / 362 frames / audio present?) + vision check per
-  segment BEFORE concat, with retakes queued for any segment that fails.
+  segment BEFORE concat, with retakes queued for any segment that fails
+  (user directive: "run new ones if they don't match").
 
 **No audio track in renders (hit live 2026-08-15):** all Act 1 segments came
 back with `audio: none` — the audio_vae produced no stream through this
 chain. Plan the soundtrack in post (see `zero-key-audio-post.md`); never
 assume usable diegetic audio from the ComfyUI port.
+
+**Backlog-depth reality (hit live 2026-08-15 overnight):** the shared box
+accepts OTHER users' jobs. One overnight session found **27 pending jobs**
+ahead of a queued retake — a ~14-hour wait at 32 min/render. Before queueing
+retakes or promising delivery timing, check `/api/jobs` (count non-terminal
+statuses) or `/queue` (pending array length). Each job's `create_time` shows
+when YOUR job entered the queue. **Decision rule (production rule 13):** if
+backlog-hours (pending × 32 min) exceeds the delivery budget, ship the best
+QA-passing take you have and DEFER the retake — a slightly-imperfect segment
+delivered on time beats a perfect one delivered 14 hours late. (seg03 take2
+with two small background llamas shipped this way; the solo retake stayed
+queued for a later pass.)

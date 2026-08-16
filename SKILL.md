@@ -164,31 +164,66 @@ STEP 4: ffmpeg concat — segments carry native audio, so it's a straight
    362 frames at 1344x768) and (b) a vision check of 2 extracted frames:
    on-model character, correct beat, NO duplicate characters, NO merged
    limbs, NO extra background characters, no text. Segments that fail get
-   queued as retakes. **Ref2va duplicates subjects when given a single
-   reference image** — use 2 reference images even for solo-character
-   scenes and add "exactly ONE single character in frame, no duplicates,
-   no cloned copies" to the prompt. Two-ref segments rendered clean.
-9. **No audio track from the ComfyUI port**: segments come back with
-   `audio: none` (audio_vae produces no stream through this chain). Build
-   the soundtrack in post with the zero-key pipeline — never assume usable
-   diegetic audio from renders.
-8. **BATCH DISCIPLINE: validate ONE render end-to-end before queueing the
-   batch** (user directive 2026-08-15). Submit segment 1, let it COMPLETE,
+   queued as retakes. User directive: "Run new ones if they don't match" —
+   keep re-rendering until QA passes; never ship a known-bad segment.
+   **Duplicate-subject pattern (definitive, 6-render sample 2026-08-15):**
+   - TWO-CHARACTER scenes + both bible refs = ALWAYS clean (seg04/05/06).
+   - SOLO scenes = ALWAYS populate the world with extra llamas (duplicate
+     foreground subject, clipped duplicate heads, background herd) — even
+     with 2 refs + "exactly one character, no duplicates" prompt language.
+   - Root cause: the style-lock paragraph ("Two stylized llamas...") is
+     inherited by solo segments, so the model fills the frame to match the
+     world description. 2 refs pin the MAIN subject but NOT the world.
+   - **Fix for solo segments: a per-segment SOLO STYLE-LOCK VARIANT** that
+     overrides the multi-character world: "A single stylized llama: navy-blue
+     and slate fur... The corral is EMPTY and QUIET — exactly ONE llama in
+     the whole scene, alone, no other animals, no other llamas anywhere, no
+     background characters, no herd." Keep the byte-identical shared
+     style-lock for two-character segments; swap in the solo variant for
+     solo ones (see `references/native-h3-nodes-comfyui.md` for the QA
+     transcript and both style-lock texts).
+9. **No audio track from the ComfyUI port — FIXED (verified 2026-08-15)**:
+   H3 IS a joint audio-video model; the canonical chain just never decoded
+   the audio half of the latent. Add `VAEDecodeAudio` + `SaveAudio` nodes
+   (they unbind the nested latent's audio tensor via `unbind()[-1]` and
+   decode through the audio_vae) to get model-native synchronized sound,
+   then mux locally. Template: `templates/h3_r2v_segment_audio.json`.
+   Do NOT paste random SFX over silent video ("computer garbage") — the
+   post SFX pipeline is only a fallback or a layer ON TOP of real audio.
+10. **BATCH DISCIPLINE: validate ONE render end-to-end before queueing the
+   batch (user directive 2026-08-15). Submit segment 1, let it COMPLETE,
    download it, ffprobe the duration (~15.08s for length 362) — only then
    queue segments 2-N. A validated first render catches workflow bugs (missing
    args, wrong length) at the cost of one render instead of six. Re-validate
    after every server restart.
-9. **SUSTAINED RENDER RATE IS ~32 MIN PER 15s SEGMENT** on an RTX 5090
+11. **SUSTAINED RENDER RATE IS ~32 MIN PER 15s SEGMENT** on an RTX 5090
    (INT8 convrot, 1344×768, 20 steps) — the first render can look much faster
    (warm model cache, ~30s) which is NOT the steady state. Budget N × 32 min
    for a batch. ETA math via `/api/jobs` timestamps.
-10. **A wedged executor dies — plan the recovery**: job `in_progress` + idle
+12. **A wedged executor dies — plan the recovery**: job `in_progress` + idle
     GPU (vram_used ≈ 0) + `/interrupt` ineffective = the ComfyUI process is
     dying. It can hard-crash (server → 000) minutes later. Recovery: operator
     restarts ComfyUI, then RESUBMIT the jobs that never recorded an
     `execution_start_time` (they didn't render; nothing lost) — don't trust
     the pre-crash queue. Full diagnostic + recovery in
     `references/native-h3-nodes-comfyui.md`.
+13. **BACKLOG-AWARE FINAL CALL (hit live 2026-08-15 overnight):** before
+    queueing retakes, check the shared box's queue depth via `/api/jobs`
+    (statuses) or `/queue` — a deep backlog means each queued retake waits
+    N × ~32 min. When a retake would land hours after the delivery deadline,
+    the right call is: ship the BEST AVAILABLE take now (QA'd), note the
+    deferred retake, and slot it in later — don't make the user wait through
+    a 27-job backlog for one segment's perfection. Decision rule: backlog
+    hours > remaining budget → ship best-available; otherwise queue the
+    retake. This applies to the batch discipline in rule 10 — validate the
+    first render, but judge retakes against queue reality.
+14. **FINAL ASSEMBLY = concat with ABSOLUTE paths**: ffmpeg's concat demuxer
+    resolves relative `file 'x.mp4'` entries against the LIST FILE's directory
+    (not the cwd) — a list written to /tmp with relative names fails with
+    `Impossible to open '/tmp/seg01...mp4'`. Write `file '/abs/path/seg.mp4'`
+    lines, or the whole thing dies on the first entry. After concat, verify
+    with ffprobe: N segments × 15.083s = total duration and
+    `nb_frames = total_seconds × 24` (e.g. 6 segments → 90.5s / 2172 frames).
 
 ## Character bible generation (no GPU needed)
 
@@ -198,6 +233,30 @@ the existing `OPENROUTER_API_KEY` in `~/.hermes/.env`. No FAL key, no local
 GPU, no ComfyUI. Verify each render with vision_analyze (anatomy, style) and
 re-roll on artifacts. API details + gotchas (image arrives in
 `message.images[]`, not `content`): `references/openrouter-image-gen.md`.
+
+## Render watching (headless batch polling)
+
+Use `scripts/watch_renders.py` — watches a set of MiniMax H3 render jobs on
+the remote ComfyUI box (192.168.50.186:8188) and downloads each output as it
+completes. Stable, parameterized replacement for hand-rolled bash poll loops
+(which died on `${VAR_$p:-}` indirect-expansion syntax errors and were
+rewritten 4x in one session — 2026-08-15). Job-prefix → local-name mapping,
+`--timeout-min` / `--interval`, and the key API facts baked in (`/api/jobs`
+is authoritative; `subfolder` comes back Windows-backslash and must be
+converted before `/view`). Full usage in the script docstring.
+
+## Overnight autonomous batch pattern (verified 2026-08-15)
+
+For a full act rendered while the user sleeps, the proven sequence:
+1. Queue all segments (after rule 10's one-render validation).
+2. A Python watcher (pattern in `scripts/watch_renders.py`) polls `/api/jobs`
+   every 30s, downloads each completed segment, ffprobes it, and writes a
+   manifest of every take on disk.
+3. On completion: vision-QA every take (2 frames each — rule 8), pick the
+   best take per segment, concat in story order (rule 14), verify total
+   duration, deliver the assembled cut.
+4. If a retake is still queued behind a deep backlog, ship best-available
+   and leave the retake queued (rule 13).
 
 ## Example
 
@@ -215,15 +274,31 @@ pattern (ComfyUI has no auth — the firewall IS the ACL).
 
 H3's audio VAE output is **near-silent** in practice (~−50 dB mean on the
 ComfyUI port) — never plan on usable diegetic sound from renders. Build the
-soundtrack in post with the fully-local, no-API-key pipeline: ffmpeg-
-synthesized cartoon SFX (`aevalsrc` recipes), archive.org public-domain
-ambience (keyless search+download), Hermes TTS lines pitch-shifted into
-character voices, all mixed per segment by one spec-driven ffmpeg command.
-Full recipes, ffmpeg expression gotchas (comma escaping, `if(lt())` instead
-of `<`, aecho on short inputs), and the mixer architecture:
-`references/zero-key-audio-post.md`. Working code:
-`~/dev/zombie-llamas/audio/` (make_sfx.py, get_ambience.py,
+soundtrack in post with the fully-local, no-API-key pipeline: real ambient
+recordings (archive.org field recordings, keyless search+download), real
+SFX, Hermes TTS lines pitch-shifted into character voices, all mixed per
+segment by one spec-driven ffmpeg command. Full recipes, ffmpeg expression
+gotchas (comma escaping, `if(lt())` instead of `<`, aecho on short inputs),
+and the mixer architecture: `references/zero-key-audio-post.md`. Working
+code: `~/dev/zombie-llamas/audio/` (make_sfx.py, get_ambience.py,
 make_voices.py, mix_segment.py).
+
+**AUDIO REALISM IS A HARD REQUIREMENT (user correction 2026-08-15):** the
+first mix used ffmpeg `aevalsrc` pure-tone synthesis (sine sweeps, saw waves)
+for SFX — the user rejected it outright: "the audio sounds like computer
+garbage." Real recordings (ambience, Foley, CC0 SFX) read as quality; tone
+synthesis reads as broken. The `aevalsrc` recipes in the reference remain
+useful as a LAST-RESORT fallback or for abstract risers, but never as the
+default SFX layer for something a human will watch.
+
+**LICENSE DISCIPLINE (user correction 2026-08-15):** only genuinely
+public-domain or CC0 sources. archive.org HOSTS many copyrighted studio
+libraries (e.g. `HannaBarberaCartoonSoundFX`, the classic-cartoon SFX
+collections) — hosting ≠ public domain; pulling those into a publishable
+movie is infringement. Safe sources: original field recordings (archive.org
+`aporee_*` etc.), CC0-tagged freesound items (filter strictly), your own
+Foley recordings. When in doubt, verify the item's license metadata before
+download — and never assume a big download count means it's free to use.
 
 ## Pitfalls
 
@@ -251,6 +326,10 @@ make_voices.py, mix_segment.py).
   result = the 124 default leaked in (the 5s trap) even if the prompt said
   15s.
 - Don't write multi-action 15s prompts (morph risk); split or imply.
+- **ffmpeg concat demuxer resolves relative paths against the LIST FILE's
+  dir, not the cwd** — a concat list in /tmp with `file 'seg.mp4'` fails
+  with `Impossible to open '/tmp/seg.mp4'`. Always write absolute paths
+  (`file '/home/.../seg.mp4'`) into the list.
 - Don't reuse a past video's subject when the user wants a NEW one — the
   FORMAT transfers, the content does not. Ask for the new topic explicitly.
 - **ComfyUI has NO authentication (verified 0.30.x cli_args.py).** No

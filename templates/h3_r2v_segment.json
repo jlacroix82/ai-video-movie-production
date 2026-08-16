@@ -1,4 +1,5 @@
 {
+  "_comment": "READY-TO-SUBMIT MiniMax H3 ref2va segment workflow (verified live 2026-08-15 on RTX 5090, ComfyUI 0.30.0). STRIP the _comment key before POSTing (validator iterates top-level keys as nodes). Swap: prompt, ref_images image name, seed. length=362 for 15s (default 124 = 5s trap).",
   "1": {
     "class_type": "UNETLoader",
     "inputs": {"unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors", "weight_dtype": "default"}
