@@ -207,6 +207,20 @@ STEP 4: ffmpeg concat — segments carry native audio, so it's a straight
    `references/native-h3-nodes-comfyui.md` (under the audio-bug section).
    Do NOT paste random SFX over silent video ("computer garbage") — the
    post SFX pipeline is only a fallback or a layer ON TOP of real audio.
+   **VET SOURCE AUDIO BEFORE MIXING (user directive 2026-08-16):** when
+   adding a sound asset (SFX, ambience, a new recording) the user wants to
+   listen to the raw clip BEFORE it gets mixed/gain'd into the scene — send
+   the candidate file ahead of time and wait for approval, don't paste it
+   blind. Two pasted SFX were rejected after mixing; the user's reply was
+   literally "Send me the recording ahead of time." This applies to any
+   source material, not just roosters.
+   **Exact output filenames (hit live 2026-08-16 — watchers 404'd until
+   discovered):** for SaveVideo prefix `foo` the video file is `foo_00001_.mp4`
+   (NOT `foo_video_00001_.mp4`); for SaveAudio prefix `foo_audio` the audio is
+   `foo_audio_00001.flac`. Both live under the prefix's parent subfolder
+   (e.g. `zombie_llamas_act1_15s`), not the output root. `/api/jobs`
+   `preview_output` names the AUDIO file, which misleads — fetch the video by
+   the `_00001_.mp4` name. `history` outputs are authoritative.
 10. **BATCH DISCIPLINE: validate ONE render end-to-end before queueing the
    batch (user directive 2026-08-15). Submit segment 1, let it COMPLETE,
    download it, ffprobe the duration (~15.08s for length 362) — only then
@@ -301,6 +315,16 @@ includes `VAEDecodeAudio` + `SaveAudio` (rule 9, template
 FLAC track (peak −16 dB, mean −38 dB — quiet but genuine; gain +6–12 dB in
 the final mix). Use that as the base soundtrack.
 
+**IN-PLACE POST-EDIT (no re-render, 2026-08-16):** an accepted render can
+gain/swap ONE sound purely in post — trim a real SFX to a single hit, mix it
+over the existing native audio at the storyboard moment with ffmpeg, and
+remux with the video (no GPU). **PAD the audio to the full video length
+first** (`apad,atrim=0:<video_s>`): the H3 flac is often ~1s shorter than
+the 15.08s video, and a `-shortest` mux then trims VIDEO frames (358 vs 362).
+Verify placement with a time-windowed volumedetect around the beat (delta vs
+pre-mix proves it landed). Full recipe + the pad gotcha: §5 of
+`references/zero-key-audio-post.md`.
+
 **Fallback — the zero-key post pipeline (when native audio is unusable):**
 H3's audio VAE output was **near-silent in practice (~−50 dB mean) on the
 VIDEO-ONLY chain that omitted VAEDecodeAudio** — so don't rely on renders
@@ -322,6 +346,16 @@ garbage." Real recordings (ambience, Foley, CC0 SFX) read as quality; tone
 synthesis reads as broken. The `aevalsrc` recipes in the reference remain
 useful as a LAST-RESORT fallback or for abstract risers, but never as the
 default SFX layer for something a human will watch.
+
+**SOURCE REAL SFX FROM FREESOUND FIRST (verified live 2026-08-16):** it has
+explicit CC licenses (search CC0 for a distributable movie) + modern real
+recordings. Key in `~/.hermes/.env` (`FREESOUND_API_KEY`), auth
+`Authorization: Token <key>`. Search `https://freesound.org/apiv2/search/text/?query=X&fields=id,name,license,duration,download`
+→ download via the sound's `download` field. Full recipes + why it beats
+archive.org: `references/freesound-sfx.md`. archive.org curated SFX
+(SoundBible) is the keyless fallback; vintage 78-RPM recordings are garbage
+— avoid. Example: Scene 1's wake-up rooster crow came from Freesound-style
+curated sources and was user-approved.
 
 **LICENSE DISCIPLINE (user correction 2026-08-15):** only genuinely
 public-domain or CC0 sources. archive.org HOSTS many copyrighted studio
