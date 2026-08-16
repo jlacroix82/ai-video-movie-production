@@ -159,6 +159,36 @@ STEP 4: ffmpeg concat — segments carry native audio, so it's a straight
 7. **Consistency ceiling is honest**: "very good, occasionally imperfect"
    faces, not pixel-perfect. Same-face-across-5-minutes is the hardest open
    problem in video gen; H3's reference modes are among the best tools.
+8. **VISUAL QA GATE BEFORE CONCAT (mandatory, hit live 2026-08-15)**: every
+   downloaded segment gets (a) an ffprobe integrity check (expect 15.083s /
+   362 frames at 1344x768) and (b) a vision check of 2 extracted frames:
+   on-model character, correct beat, NO duplicate characters, NO merged
+   limbs, NO extra background characters, no text. Segments that fail get
+   queued as retakes. **Ref2va duplicates subjects when given a single
+   reference image** — use 2 reference images even for solo-character
+   scenes and add "exactly ONE single character in frame, no duplicates,
+   no cloned copies" to the prompt. Two-ref segments rendered clean.
+9. **No audio track from the ComfyUI port**: segments come back with
+   `audio: none` (audio_vae produces no stream through this chain). Build
+   the soundtrack in post with the zero-key pipeline — never assume usable
+   diegetic audio from renders.
+8. **BATCH DISCIPLINE: validate ONE render end-to-end before queueing the
+   batch** (user directive 2026-08-15). Submit segment 1, let it COMPLETE,
+   download it, ffprobe the duration (~15.08s for length 362) — only then
+   queue segments 2-N. A validated first render catches workflow bugs (missing
+   args, wrong length) at the cost of one render instead of six. Re-validate
+   after every server restart.
+9. **SUSTAINED RENDER RATE IS ~32 MIN PER 15s SEGMENT** on an RTX 5090
+   (INT8 convrot, 1344×768, 20 steps) — the first render can look much faster
+   (warm model cache, ~30s) which is NOT the steady state. Budget N × 32 min
+   for a batch. ETA math via `/api/jobs` timestamps.
+10. **A wedged executor dies — plan the recovery**: job `in_progress` + idle
+    GPU (vram_used ≈ 0) + `/interrupt` ineffective = the ComfyUI process is
+    dying. It can hard-crash (server → 000) minutes later. Recovery: operator
+    restarts ComfyUI, then RESUBMIT the jobs that never recorded an
+    `execution_start_time` (they didn't render; nothing lost) — don't trust
+    the pre-crash queue. Full diagnostic + recovery in
+    `references/native-h3-nodes-comfyui.md`.
 
 ## Character bible generation (no GPU needed)
 
@@ -209,6 +239,17 @@ make_voices.py, mix_segment.py).
   `CreateVideo` (fps 24) node between them, or the validator fails with
   `return_type_mismatch`. Rebuild the submitted JSON from the patched
   workflow file (a stale /tmp copy silently re-sends the old graph).
+- **`SaveVideo` REQUIRES the `codec` arg (`"codec": "auto"`)** — omit it and
+  the job runs the FULL diffusion (30+ min, all 362 frames) then dies at the
+  save step with `TypeError: SaveVideo.execute() missing 1 required
+  positional argument: 'codec'` and a BLANK UI error. A render that "fails
+  at the very end after a long run" = check the save node's required args
+  first. Cost us 2× 31-min renders (2026-08-15).
+- **Verify duration on the FILE, not the intent:** after download,
+  `ffprobe -v error -select_streams v:0 -show_entries stream=duration -of
+  csv=p=0 out.mp4` must read ~15.08s for a `length: 362` job. A shorter
+  result = the 124 default leaked in (the 5s trap) even if the prompt said
+  15s.
 - Don't write multi-action 15s prompts (morph risk); split or imply.
 - Don't reuse a past video's subject when the user wants a NEW one — the
   FORMAT transfers, the content does not. Ask for the new topic explicitly.

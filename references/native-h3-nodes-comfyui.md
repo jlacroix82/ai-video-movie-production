@@ -65,8 +65,17 @@ KSampler          (model=sigma-shift, positive, latent, seed, steps ~20,
                    cfg 1.0, sampler euler, scheduler simple)
 VAEDecode         (samples -> IMAGE)                    # video VAE
 CreateVideo       (images -> VIDEO, fps 24)  ← REQUIRED BRIDGE
-SaveVideo         (video -> mp4, format "mp4")
+SaveVideo         (video -> mp4, format "mp4", codec "auto")  ← codec REQUIRED
 ```
+
+**Gotcha (hit live, cost 2× 31-min renders):** `SaveVideo.execute()` REQUIRES
+the `codec` argument (`"codec": "auto"`). Omit it and the job runs the FULL
+diffusion (all 362 frames sampled, 30+ min) then dies at the save step with:
+`TypeError: SaveVideo.execute() missing 1 required positional argument:
+'codec'` — and the UI shows a BLANK error (it failed at save, after the real
+work). Same-class trap: a render that "fails at the very end after a long
+run" = check the save node's required args first; the 5s renders from other
+workflows worked only because they included `codec`.
 
 **Gotcha (hit live):** `VAEDecode` outputs `IMAGE`, but `SaveVideo` wants
 `VIDEO` → validator: `return_type_mismatch: received_type(IMAGE) mismatch
@@ -98,7 +107,98 @@ curl -s http://<win-ip>:8188/history/<prompt_id>
 # download output: GET /view?filename=...&subfolder=...&type=output
 ```
 
-Validation is a GATE: submit, read `node_errors` (precise per-node
+**RETRIEVING RENDERED OUTPUTS — `/api/jobs` is the authoritative locator
+(verified live 2026-08-15, saves a long 404 hunt):** after a batch of
+renders, `/history/{id}` can report `status: success` with an EMPTY
+`outputs` dict (the frontend tracks files separately), and `/view` 404s on
+every guessed filename/subfolder. The working path:
+
+```bash
+# 1. list jobs; each carries preview_output with the REAL file location
+curl -s http://<win-ip>:8188/api/jobs | python3 -c "
+import sys, json
+for j in json.load(sys.stdin).get('jobs', []):
+    po = j.get('preview_output') or {}
+    if po.get('filename'):
+        print(po['filename'], '|', po.get('subfolder','').replace('\\\\','/'))
+"
+# 2. fetch with the EXACT subfolder from preview_output (Windows backslash!)
+curl -s -o seg.mp4 "http://<win-ip>:8188/view?filename=<fn>&subfolder=<sub>&type=output"
+```
+
+`preview_output` carries `filename`, `subfolder` (Windows `\` — convert to
+`/` for the URL), `type`, `nodeId`. Filenames follow the SaveVideo prefix
+(e.g. `seg06_the-plan_take2_00001_.mp4` under `zombie_llamas/act1`).
+Never guess subfolders — read them from `/api/jobs`. Jobs also expose
+`status` (completed/failed), `create_time`, `execution_start_time`,
+`execution_end_time`. A job that ran 30+ min then shows `failed` with a
+BLANK error message = execution-time failure (model/param), not a
+validation issue — re-check the workflow rather than trusting absence of
+error text as success. Also: a `failed` job can still be preceded by
+successful renders from the same box — check `/api/jobs` for the full
+picture before assuming the pipeline is broken.
+
+**Stuck-job diagnostic (hit live 2026-08-15):** a job can sit `running` in
+`/queue` for 30+ min while the GPU does NOTHING. Check `/system_stats` →
+`vram_used` ≈ 0 (the ref2va model needs ~20 GB when loaded) = the render is
+HUNG, not computing. `POST /interrupt` may NOT clear a hung job — the box's
+ComfyUI process likely needs a manual restart on the Windows side. A job that
+runs 30+ min then shows `failed` with a BLANK error message = execution-time
+failure (model/param/config), not a validation issue — re-check the workflow;
+absence of error text is NOT success.
+
+**Wedge → process death (escalation, hit live 2026-08-15):** a job that
+wedges `in_progress` with an idle GPU and survives `/interrupt` is a dying
+executor, not a stuck queue. Minutes later the whole ComfyUI process can die
+(`system_stats` → HTTP 000, connection refused). When that happens:
+1. Have the Windows-side operator close the ComfyUI window and relaunch with
+   `Start-ComfyUI-LAN.cmd` (NOT the old launcher).
+2. After the server returns, check `/api/jobs` for the batch: jobs that
+   never recorded `execution_start_time` did NOT render — **resubmit them**
+   (their params are still valid; nothing was lost). Jobs with a completed
+   timestamp are safe on disk.
+3. Don't trust the pre-crash queue — the executor's pending list dies with
+   the process. Resubmit explicitly, fresh queue numbers are fine.
+
+**Batch queue discipline (user directive 2026-08-15):** before queueing a
+multi-segment batch, submit ONE segment, let it COMPLETE, download it, and
+`ffprobe` the duration — only then queue the rest. A validated first render
+catches workflow bugs (missing args, wrong length) at the cost of one
+~32-min render instead of six. Also do this after every server restart.
+
+**Real render timing (measured 2026-08-15, RTX 5090, INT8 convrot,
+1344×768, length 362, 20 steps): ~32 min per 15s segment sustained.**
+The first render in a batch can appear much faster (30s — warm model cache),
+which is NOT the steady-state rate; subsequent segments settle at ~32 min
+each. ETA math for N segments: N × 32 min after the first. Timestamps are on
+`/api/jobs` (`create_time` / `execution_start_time` / `execution_end_time`)
+for precise per-segment timing and ETA checks.
+
+**Duration verification after download (always do this):** for a `length:
+362` job, `ffprobe -v error -select_streams v:0 -show_entries
+stream=duration -of csv=p=0 out.mp4` must read ~15.08s. A shorter duration
+means the workflow used the 124 default (the 5s trap) even when the prompt
+text said 15s — verify the actual file, not the intent.
+
+## ffmpeg concat gotcha (hit live 2026-08-15)
+
+The concat demuxer resolves `file 'X'` lines **relative to the list file's
+own directory**, not the shell cwd — a relative-path list written to /tmp
+fails with `Impossible to open '/tmp/seg01_...mp4'`. Use absolute paths in
+the list:
+
+```bash
+printf "file '%s'\n" /abs/path/seg01_*_take2_00001_.mp4 ... > list.txt
+ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy combined.mp4
+```
+
+`-c copy` (stream copy) preserves native H3 audio — no re-encode needed for
+same-format (1344×768, h264+aac) segments. Segments picked per story order
+(take2 per segment is a sane default; swap takes by editing the list and
+re-running — a 30-second redo).
+## Validation is a GATE
+
+Submit, read `node_errors` (precise per-node
 messages like `return_type_mismatch`, `value_not_in_list`), fix, resubmit —
 no blind guessing. Model files live under the folders the loaders list
 (`/object_info` is authoritative — e.g. fp8 checkpoint appears under
@@ -114,3 +214,32 @@ shows `queue_running` + `queue_pending` arrays. A `/history/{id}` poll returns
 Check `/queue` first, then poll history. The ready-to-submit 11-node workflow
 JSON lives at `../templates/h3_r2v_segment.json` (strip `_comment` before
 POSTing; swap prompt / ref image / seed per segment).
+
+**SaveVideo REQUIRES `codec` (hit live 2026-08-15, cost 2 wasted 31-min renders):**
+`SaveVideo.execute() missing 1 required positional argument: 'codec'` — the
+job renders the FULL diffusion then dies at the save step with a BLANK UI
+error (which looks like a mysterious hang: GPU idle after 31 min, queue stuck,
+`/interrupt` won't clear it). Fix: `"codec": "auto"` on the SaveVideo node.
+A wedged executor that survives `/interrupt` + idle GPU = the process is dying
+— restart ComfyUI on the box (close window, relaunch `Start-ComfyUI-LAN.cmd`),
+then resubmit. The completed renders (pre-wedge) are safe on disk.
+
+**Visual QA is MANDATORY per segment (hit live 2026-08-15):** after download,
+extract 2 frames (early + late) and vision-check each: on-model character,
+correct beat, no duplicate characters, no merged limbs, no text, no extra
+background characters. Findings from the first Act 1 batch:
+- **Single-reference segments (1 ref image) produced duplication artifacts**
+  (two identical Larrys, clipped duplicate heads) — ref2va hallucinates
+  clones when the character isn't pinned firmly.
+- **Two-reference segments rendered CLEAN** (Larry + Lenny both pinned).
+- **Fix: use 2 reference images even in solo-character scenes** + add
+  "exactly ONE single character in frame, no duplicates, no cloned copies,
+  no extra llamas in the background, clean anatomy" to the prompt.
+- This QA gate is now part of the standard workflow: integrity check
+  (ffprobe: 15.083s / 362 frames / audio present?) + vision check per
+  segment BEFORE concat, with retakes queued for any segment that fails.
+
+**No audio track in renders (hit live 2026-08-15):** all Act 1 segments came
+back with `audio: none` — the audio_vae produced no stream through this
+chain. Plan the soundtrack in post (see `zero-key-audio-post.md`); never
+assume usable diegetic audio from the ComfyUI port.
