@@ -146,11 +146,21 @@ STEP 4: ffmpeg concat — segments carry native audio, so it's a straight
 3. **NO TEXT IN RENDERS**: AI text = typos ("ZOMBE LLAMS"). Render scenes
    text-free; add title cards/taglines in POST with ffmpeg drawtext (local,
    scriptable, no typos) — no paid editor needed.
-4. **DIALOGUE MINIMALISM**: H3 lip-sync is the weakest link. Keep spoken
-   lines to 2-4 words max ("Lenny. LENNY." / "Brains!"), lean on physical
-   acting, blurbles, sighs, eye-work. The comedy/irony must read visually
-   with or without dialogue. Use the `<d>[English] Line.</d>` token format
-   for lines that must be spoken.
+4. **DIALOGUE MINIMALISM + VOICE BIBLE (user-driven insight 2026-08-16):**
+   H3 lip-sync is the weakest link. Keep spoken lines to 2-4 words max
+   ("Lenny. LENNY." / "Brains!"), lean on physical acting, blurbles, sighs,
+   eye-work. The comedy/irony must read visually with or without dialogue.
+   **When a line MUST be spoken, write it as STRUCTURED SPEECH, never prose:**
+   `The <voice-spec identifying phrase> (S1) says: <d>[English] Actual words.</d>`
+   — stable speaker ID `(S1)` per character, voice spec (age/gender/pitch/
+   timbre/rate/accent) OUTSIDE `<d>`, and ONLY the language tag + verbatim
+   words INSIDE `<d>`. Define each speaking character's voice ONCE in a
+   **voice bible** (parallel to the visual character bible) and reuse it at
+   every appearance. **Prose dialogue (`"Larry says: ..."`) produces
+   GIBBERISH audio** — H3 free-associates when speech isn't structurally
+   specified (verified live 2026-08-16 on seg04-06). Full spec, cross-shot
+   continuity tokens, the Ref2VA six-section structure, and a worked Zombie
+   Llamas voice bible: `references/h3-dialogue-voice-spec.md`.
 5. **STATIONARY GAG CHARACTER = cheap reliable renders**: a background
    character who only makes faces (no physics, no motion) gives palate
    cleansers that render reliably and boost runtime.
@@ -188,6 +198,13 @@ STEP 4: ffmpeg concat — segments carry native audio, so it's a straight
    (they unbind the nested latent's audio tensor via `unbind()[-1]` and
    decode through the audio_vae) to get model-native synchronized sound,
    then mux locally. Template: `templates/h3_r2v_segment_audio.json`.
+   **Audio output realities (verified live 2026-08-16):** the audio file is
+   `.flac` (NOT `.wav`), `/api/jobs` `preview_output` points at the audio
+   node not the video (fetching its filename gave a flac renamed .mp4), and
+   native audio is QUIET (peak −16 dB, mean −38 dB — plan a mix-time gain/
+   limiter). Mux: `ffmpeg -i vid.mp4 -i aud.flac -map 0:v -map 1:a -c:v copy
+   -c:a aac -shortest out.mp4`. Full retrieval + mux recipe in
+   `references/native-h3-nodes-comfyui.md` (under the audio-bug section).
    Do NOT paste random SFX over silent video ("computer garbage") — the
    post SFX pipeline is only a fallback or a layer ON TOP of real audio.
 10. **BATCH DISCIPLINE: validate ONE render end-to-end before queueing the
@@ -217,6 +234,12 @@ STEP 4: ffmpeg concat — segments carry native audio, so it's a straight
     hours > remaining budget → ship best-available; otherwise queue the
     retake. This applies to the batch discipline in rule 10 — validate the
     first render, but judge retakes against queue reality.
+    **When a corrected workflow supersedes everything queued (e.g. the audio
+    chain fix), you can CLEAR the shared box's pending queue and resubmit
+    your batch fresh** — `POST /queue {"delete": [<ids>]}` wipes other
+    sessions' backlog (returns an EMPTY non-JSON body with HTTP 200 — that's
+    success, verify with `GET /queue` → pending 0). Full recipe in
+    `references/native-h3-nodes-comfyui.md`.
 14. **FINAL ASSEMBLY = concat with ABSOLUTE paths**: ffmpeg's concat demuxer
     resolves relative `file 'x.mp4'` entries against the LIST FILE's directory
     (not the cwd) — a list written to /tmp with relative names fails with
@@ -272,15 +295,24 @@ pattern (ComfyUI has no auth — the firewall IS the ACL).
 
 ## Post-production audio (zero-key)
 
-H3's audio VAE output is **near-silent** in practice (~−50 dB mean on the
-ComfyUI port) — never plan on usable diegetic sound from renders. Build the
-soundtrack in post with the fully-local, no-API-key pipeline: real ambient
-recordings (archive.org field recordings, keyless search+download), real
-SFX, Hermes TTS lines pitch-shifted into character voices, all mixed per
-segment by one spec-driven ffmpeg command. Full recipes, ffmpeg expression
-gotchas (comma escaping, `if(lt())` instead of `<`, aecho on short inputs),
-and the mixer architecture: `references/zero-key-audio-post.md`. Working
-code: `~/dev/zombie-llamas/audio/` (make_sfx.py, get_ambience.py,
+**PREFER MODEL-NATIVE AUDIO FIRST (fixed 2026-08-15):** once the chain
+includes `VAEDecodeAudio` + `SaveAudio` (rule 9, template
+`templates/h3_r2v_segment_audio.json`), each segment returns a real ← sync'd
+FLAC track (peak −16 dB, mean −38 dB — quiet but genuine; gain +6–12 dB in
+the final mix). Use that as the base soundtrack.
+
+**Fallback — the zero-key post pipeline (when native audio is unusable):**
+H3's audio VAE output was **near-silent in practice (~−50 dB mean) on the
+VIDEO-ONLY chain that omitted VAEDecodeAudio** — so don't rely on renders
+that skipped the audio nodes. For segments without usable native sound, build
+the soundtrack in post with the fully-local, no-API-key pipeline: real
+ambient recordings (archive.org field recordings, keyless search+download),
+real SFX, Hermes TTS lines pitch-shifted into character voices, all mixed
+per segment by one spec-driven ffmpeg command. Full recipes, ffmpeg
+expression gotchas (comma escaping, `if(lt())` instead of `<`, aecho on
+short inputs), and the mixer architecture:
+`references/zero-key-audio-post.md`. Working code:
+`~/dev/zombie-llamas/audio/` (make_sfx.py, get_ambience.py,
 make_voices.py, mix_segment.py).
 
 **AUDIO REALISM IS A HARD REQUIREMENT (user correction 2026-08-15):** the
